@@ -11,6 +11,8 @@ import { readIdentitySecret } from '../../src/main/providers/identityFile.ts';
 import {
   IDENTITY_SCHEMA,
   IdentityUnavailable,
+  NONCE_HEADER,
+  PROOF_HEADER,
   base64url,
   computeProof,
   decodeBase64urlExact,
@@ -50,6 +52,12 @@ function record(overrides: Record<string, unknown> = {}): string {
 }
 
 describe('server identity proof', () => {
+  test('uses neutral protocol identifiers', () => {
+    assert.equal(IDENTITY_SCHEMA, 'loopback-model-identity/v1');
+    assert.equal(NONCE_HEADER, 'x-model-identity-nonce');
+    assert.equal(PROOF_HEADER, 'x-model-identity-proof');
+  });
+
   test('the shared vector gives the service its proof', () => {
     const { secret, nonce, server, client, model, proof } = VECTOR;
     assert.equal(nonce, base64url(bytes(32)));

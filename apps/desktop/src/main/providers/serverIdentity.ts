@@ -16,8 +16,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const IDENTITY_SCHEMA = 'loopback-model-identity/v1';
-export const NONCE_HEADER = 'x-anvil-identity-nonce';
-export const PROOF_HEADER = 'x-anvil-identity-proof';
+export const NONCE_HEADER = 'x-model-identity-nonce';
+export const PROOF_HEADER = 'x-model-identity-proof';
 const SECRET_BYTES = 32;
 const NONCE_BYTES = 32;
 const PROOF_BYTES = 32;
