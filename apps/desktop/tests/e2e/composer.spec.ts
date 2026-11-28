@@ -2005,6 +2005,8 @@ test.describe('Inspect', () => {
       '⚠ This route’s temporary allowance has ended, so nothing was sent. Your edits and the previous draft are kept. Switch back to the default offline mode, or wait for a renewed build.',
     );
     await expect(status(page)).not.toContainText('try again');
+    await expect(inspectButton(page)).toHaveCount(0);
+    await expect(rewriteButton(page)).toHaveAttribute('aria-disabled', 'false');
     await expect(transcript(page)).toHaveValue('Synthetic note: meet at noon.');
   });
 

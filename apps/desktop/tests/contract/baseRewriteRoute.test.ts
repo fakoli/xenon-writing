@@ -28,7 +28,7 @@ import { createSyntheticMain } from '../../src/main/synthetic.ts';
 import type { Caller } from '../../src/main/sessionRegistry.ts';
 import { createDesktopApi } from '../../src/preload/desktop.ts';
 import type { PreloadTransport } from '../../src/preload/desktop.ts';
-import { createSession, reduce, rewriteRequest } from '../../src/renderer/session.ts';
+import { createSession, outcomeGated, reduce, rewriteRequest } from '../../src/renderer/session.ts';
 import type { SessionState } from '../../src/renderer/session.ts';
 import { settle } from '../fixtures/clock.ts';
 
@@ -228,6 +228,9 @@ describe('the local base rewrite route', () => {
     assert.equal((await a.rewrite('Synthetic note: meet at noon.')).ok, true, 'accepted, then refused by the route');
     assert.equal(requests.length, 0);
     assert.equal(a.s().notice, 'route_expired');
+    assert.equal(outcomeGated(a.s()), false, 'refused before dispatch, so no unknown-outcome gate');
+    assert.deepEqual(a.s().unresolved, []);
+    assert.deepEqual(a.s().outcomes, []);
     assert.equal(a.s().draft, null);
     assert.equal(a.fixture.calls, 0, 'no fallback');
   });
