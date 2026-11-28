@@ -15,6 +15,7 @@ export const FAILURE_CODES = [
   'unsupported',
   'invalid_input',
   'route_unavailable',
+  'route_expired',
   'timed_out',
   'cancelled',
   'unknown_outcome',

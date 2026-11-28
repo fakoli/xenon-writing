@@ -130,7 +130,7 @@ export interface ChatRewriteConfig {
   readonly requireMarker?: string;
   /**
    * When set, the route is approved only before this instant (milliseconds
-   * since the Unix epoch): from then on every job is `route_unavailable`
+   * since the Unix epoch): from then on every job is `route_expired`
    * before dispatch, and nothing is sent. Read from `now`, `Date.now` by
    * default. The local base rewrite route's allowance ends on a fixed date.
    */
@@ -258,7 +258,7 @@ export function createChatRewriteProvider(config: ChatRewriteConfig): ChatRewrit
     },
     async run(input, control) {
       // Checked at every job, so an app left running past the end sends nothing either.
-      if (allowedUntil !== undefined && !(now() < allowedUntil)) throw new ProviderFailure('route_unavailable');
+      if (allowedUntil !== undefined && !(now() < allowedUntil)) throw new ProviderFailure('route_expired');
       if (input.transcript.trim() === '' || utf8Bytes(input.transcript) > route.limits.transcriptBytes) {
         throw new ProviderFailure('invalid_input');
       }

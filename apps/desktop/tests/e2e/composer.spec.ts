@@ -1994,6 +1994,20 @@ test.describe('Inspect', () => {
     await expect(status(page)).toHaveText('⚠ New rewrites are paused because an earlier outcome is unknown. Inspect says what is known.');
   });
 
+  test('an expired route allowance shows a clear warning without telling the user to try again', async ({ page }) => {
+    await open(page, { routes: [BASE_ROUTE, ASR_ROUTE] });
+    await sendToBase(page);
+    const req = await lastSent(page);
+    await emit(page, { type: 'rewrite.accepted', clientRequestId: req.clientRequestId, jobId: 'j1', sourceRevision: req.sourceRevision, steeringRevision: req.steeringRevision });
+    await emit(page, { type: 'rewrite.failed', clientRequestId: req.clientRequestId, jobId: 'j1', code: 'route_expired' });
+    await expect(status(page)).toHaveAttribute('data-kind', 'warning');
+    await expect(status(page)).toHaveText(
+      '⚠ This route’s temporary allowance has ended, so nothing was sent. Your edits and the previous draft are kept. Switch back to the default offline mode, or wait for a renewed build.',
+    );
+    await expect(status(page)).not.toContainText('try again');
+    await expect(transcript(page)).toHaveValue('Synthetic note: meet at noon.');
+  });
+
   test('several unknown outcomes are each named on their own Acknowledge', async ({ page }) => {
     const later = { kind: 'transcribe', jobId: 't-two', routeKey: 'local-base-rewrite', sentAt: SENT_AT + 60_000, clearance: 'acknowledge' };
     await open(page, { routes: [BASE_ROUTE, ASR_ROUTE], unresolved: [OLD_OUTCOME, later] });

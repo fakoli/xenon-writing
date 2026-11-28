@@ -336,12 +336,12 @@ describe('chat-rewrite provider core', () => {
   test('an allowance is checked against the clock before any check of the text, and refuses without sending', async () => {
     const { transport, requests } = fakeTransport(async () => baseReply('Meet at noon.'));
     assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => 1_999 }), { ok: true, result: { actualMode: 'base', actualIdentity: 'example-base-model', text: 'Meet at noon.' } });
-    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => 2_000 }), { ok: false, code: 'route_unavailable' });
-    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => Number.NaN }), { ok: false, code: 'route_unavailable' }, 'a clock that cannot be read refuses');
-    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => 2_000, requireMarker: 'synthetic' }, job(BASE_ROUTE, 'Meet at noon.', '')), { ok: false, code: 'route_unavailable' }, 'ended, whatever the text');
+    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => 2_000 }), { ok: false, code: 'route_expired' });
+    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => Number.NaN }), { ok: false, code: 'route_expired' }, 'a clock that cannot be read refuses');
+    assert.deepEqual(await runOne(transport, { allowedUntil: 2_000, now: () => 2_000, requireMarker: 'synthetic' }, job(BASE_ROUTE, 'Meet at noon.', '')), { ok: false, code: 'route_expired' }, 'ended, whatever the text');
     assert.equal(requests.length, 1);
     // Without an injected clock it reads the real one.
-    assert.deepEqual(await runOne(transport, { allowedUntil: Date.now() - 60_000 }), { ok: false, code: 'route_unavailable' });
+    assert.deepEqual(await runOne(transport, { allowedUntil: Date.now() - 60_000 }), { ok: false, code: 'route_expired' });
     assert.equal(requests.length, 1);
     assert.equal((await runOne(transport, { allowedUntil: Date.now() + 3_600_000 })).ok, true);
     assert.equal(requests.length, 2);

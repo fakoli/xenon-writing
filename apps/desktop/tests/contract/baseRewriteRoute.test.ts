@@ -212,7 +212,7 @@ describe('the local base rewrite route', () => {
       now = at;
       await assert.rejects(
         provider.run({ jobId, transcript: 'Synthetic note: meet at noon.', steering: '' }, control),
-        (e: unknown) => e instanceof ProviderFailure && e.code === 'route_unavailable',
+        (e: unknown) => e instanceof ProviderFailure && e.code === 'route_expired',
         'the same provider, so an app left running past the end refuses too',
       );
     }
@@ -221,13 +221,13 @@ describe('the local base rewrite route', () => {
     assert.equal(provider.sends, 1);
   });
 
-  test("main's clock reaches the route: past the end, a rewrite is route_unavailable and never sent", async () => {
+  test("main's clock reaches the route: past the end, a rewrite is route_expired and never sent", async () => {
     const { transport, requests } = fakeTransport(async () => reply('Synthetic note: meet at noon, please.'));
     const a = app(transport, () => ALLOWANCE_END);
     await a.start();
     assert.equal((await a.rewrite('Synthetic note: meet at noon.')).ok, true, 'accepted, then refused by the route');
     assert.equal(requests.length, 0);
-    assert.equal(a.s().notice, 'route_unavailable');
+    assert.equal(a.s().notice, 'route_expired');
     assert.equal(a.s().draft, null);
     assert.equal(a.fixture.calls, 0, 'no fallback');
   });
@@ -244,7 +244,7 @@ describe('the local base rewrite route', () => {
     t.mock.timers.setTime(ALLOWANCE_END);
     assert.equal((await a.rewrite('Synthetic note: meet at one.')).ok, true, 'accepted by main, then refused by the route');
     assert.equal(requests.length, 1, 'never sent once it ended');
-    assert.equal(a.s().notice, 'route_unavailable');
+    assert.equal(a.s().notice, 'route_expired');
   });
 
   test('switched on, main offers the base route instead of the fixture, and a rewrite goes through it once', async () => {

@@ -48,7 +48,7 @@ if (!process.argv.includes('--send')) {
     console.log(`canary: ok in ${ms} ms, mode ${outcome.result.actualMode}, identity ${outcome.result.actualIdentity}`);
     console.log(`draft: ${outcome.result.text}`);
   } else {
-    const ended = !(Date.now() < BASE_REWRITE_SETTINGS.allowedUntil);
+    const ended = outcome.code === 'route_expired' || !(Date.now() < BASE_REWRITE_SETTINGS.allowedUntil);
     console.log(`canary: ${outcome.code} in ${ms} ms${ended ? ` (the allowance ended at ${new Date(BASE_REWRITE_SETTINGS.allowedUntil).toISOString()}; nothing was sent)` : ''}`);
   }
 }
