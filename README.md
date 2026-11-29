@@ -1,4 +1,6 @@
-# Xenon Writing desktop
+# Xenon Writing desktop (frozen Electron edition)
+
+> **Superseded by [Anvil Scribe](https://github.com/fakoli/anvil-scribe):** Active cross-platform desktop development has moved to the standalone Rust + GPUI application in [`fakoli/anvil-scribe`](https://github.com/fakoli/anvil-scribe). This Electron repository is kept frozen at its offline Phase 1 baseline for reference.
 
 An Electron desktop client for Xenon Writing, a voice-to-writing assistant. You type or record a transcript, add optional steering, and get a rewritten draft that you review and copy yourself. It targets macOS on Apple silicon, macOS 15 or later.
 
