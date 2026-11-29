@@ -62,17 +62,17 @@ for (const [intent, channel] of Object.entries(CHANNELS)) {
 /**
  * Until the page first paints, a window shows its own background, white by default: a white flash
  * before every dark-mode launch (measured in the desktop README's evidence). Use the page's own
- * background instead, Chromium's Canvas color: #121212 in dark, white in light.
+ * Anvil canvas background instead: #0a0e13 in dark, #ffffff in light.
  */
-const windowBackground = () => (nativeTheme.shouldUseDarkColors ? '#121212' : '#ffffff');
+const windowBackground = () => (nativeTheme.shouldUseDarkColors ? '#0a0e13' : '#ffffff');
 
 function createWindow(): void {
   const window = new BrowserWindow({
-    width: 1100,
-    height: 760,
+    width: 1280,
+    height: 840,
     minWidth: 320,
     minHeight: 480,
-    title: 'Xenon Writing',
+    title: 'Anvil Scribe',
     backgroundColor: windowBackground(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

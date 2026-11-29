@@ -1,13 +1,15 @@
 /**
- * Packet B accessible shell: toolbar, source pane and draft pane around the
- * Packet A reducer. Session rules live in session.ts, the recorder's in
- * recording.ts and the first-send consent rule in sendConsent.ts; this file
- * dispatches intents and forwards frozen requests to Packet C's façade.
+ * Anvil Scribe desktop studio shell: Liquid Glass chrome with top-level
+ * Compose / History / Profiles tabs around the pure session reducer
+ * (session.ts), recorder state machine (recording.ts), and Scribe workspace
+ * reducer (scribeWorkspace.ts).
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CONTRACT_VERSION } from '../contracts/session.ts';
 import type { FailureCode, MainEvent, OutcomeReport, RouteDescriptor } from '../contracts/session.ts';
 import type { AudioSummary, CapabilityAction, CaptureEndReason, PublishedRoute } from '../contracts/ipc.ts';
+import { FREEFORM_PROFILE_ID, composeRewriteSteering } from '../contracts/scribe.ts';
+import type { ConnectionMode, MemoOrigin } from '../contracts/scribe.ts';
 import type { DesktopApi } from '../preload/desktop.ts';
 import { copyEligibility, createSession, outcomeGated, reduce, rewriteBlocker, rewriteRequest, transcribeBlocker, transcribeRequest } from './session.ts';
 import type { SessionAction, SessionState } from './session.ts';
@@ -17,29 +19,37 @@ import { createRecorder, recorderBusy, reduceRecorder } from './recording.ts';
 import type { RecorderAction, RecorderState } from './recording.ts';
 import type { JobKind } from './session.ts';
 import { DraftPane, modeLabel } from './DraftPane.tsx';
-import type { CopyOutcome } from './DraftPane.tsx';
+import type { CopyFeedback, CopyOutcome } from './DraftPane.tsx';
 import { canConfirmSend, destinationText, needsSendConfirmation } from './sendConsent.ts';
 import { inspectFacts } from './inspectFacts.ts';
 import type { AcknowledgeStatus } from './Inspect.tsx';
+import { HistoryView, ProfilesView, SettingsView } from './LibraryViews.tsx';
+import {
+  activeMemo,
+  activeOutput,
+  allProfiles,
+  allTargets,
+  createWorkspace,
+  findProfile,
+  isTrainingExcluded,
+  reduceWorkspace,
+} from './scribeWorkspace.ts';
+import type { ProfileInput, TargetInput, WorkspaceAction, WorkspaceState } from './scribeWorkspace.ts';
+
+export type WorkspaceTab = 'compose' | 'history' | 'profiles' | 'settings';
 
 export interface SessionInit {
   readonly sessionId: string;
   readonly epoch: number;
   readonly route: RouteDescriptor | null;
   readonly transcribeRoute?: RouteDescriptor | null;
-  /** Main's label for the rewrite route, e.g. "Local base model (test text only)". */
   readonly routeLabel?: string;
-  /** Where the rewrite route runs: synthetic, local or remote. */
   readonly routeLocationClass?: string;
-  /** What main offers this session; audio actions appear only when offered. */
   readonly actions?: readonly CapabilityAction[];
-  /** Every route main publishes, so Inspect can name the route an unknown outcome went to. */
   readonly routes?: readonly PublishedRoute[];
-  /** Unknown outcomes already open when the session started (a reload): new work waits and Inspect is offered. */
   readonly outcomes?: readonly OutcomeReport[];
 }
 
-/** Why an import failed, in words, with what the user can do next. */
 const IMPORT_FAILURES: Partial<Record<FailureCode, string>> = {
   invalid_input: 'That file can’t be used. Choose a WAV file that is mono, 16 kHz, 16-bit and at most 30 seconds.',
   unsupported: 'That WAV is in another format. Choose a mono, 16 kHz, 16-bit WAV of at most 30 seconds.',
@@ -47,29 +57,20 @@ const IMPORT_FAILURES: Partial<Record<FailureCode, string>> = {
   denied: 'This session ended before the file arrived. Choose it again.',
 };
 
-// Fixed steps; a persisted preference waits for an approved storage design.
 const TEXT_SCALES = [0.875, 1, 1.125, 1.25, 1.5, 1.75, 2] as const;
 const DEFAULT_SCALE_INDEX = 1;
 
-/**
- * Events main sent before the Composer subscribed (after createSession replied), buffered by main.tsx.
- * The first subscription takes them, in order, and stops the buffer.
- */
 export interface EarlyEvents {
   readonly events: MainEvent[];
   stop: () => void;
 }
 
-/** Reducer state plus what the shell derives from each transition. */
 interface SessionView {
   readonly state: SessionState;
-  /** Which job the shown notice is about. */
   readonly kind: JobKind;
-  /** The last change was a transcription filling the empty transcript. */
   readonly filled: boolean;
 }
 
-/** Holds the reducer state; a ref keeps event handlers on the latest state. */
 function useSession(api: DesktopApi | null, init: SessionInit, early: EarlyEvents | undefined) {
   const ref = useRef<SessionView | null>(null);
   if (ref.current === null) ref.current = { state: createSession(init), kind: 'rewrite', filled: false };
@@ -86,7 +87,6 @@ function useSession(api: DesktopApi | null, init: SessionInit, early: EarlyEvent
   useEffect(() => {
     if (api === null) return;
     const unsubscribe = api.onEvent(apply);
-    // Then what arrived before this subscription, oldest first. Nothing can arrive in between: both run in this one task.
     if (early !== undefined) {
       early.stop();
       for (const event of early.events.splice(0)) apply(event);
@@ -96,25 +96,32 @@ function useSession(api: DesktopApi | null, init: SessionInit, early: EarlyEvent
   return { ...view, apply, latest: () => (ref.current as SessionView).state };
 }
 
-/** The two-column layout, the same query as the `.panes` rule in styles.css. */
+function useWorkspace() {
+  const ref = useRef<WorkspaceState | null>(null);
+  if (ref.current === null) ref.current = createWorkspace({ initialMemoId: crypto.randomUUID(), now: Date.now() });
+  const [workspace, setWorkspace] = useState(ref.current);
+  const dispatch = useCallback((action: WorkspaceAction): WorkspaceState => {
+    const next = reduceWorkspace(ref.current as WorkspaceState, action);
+    if (next !== ref.current) {
+      ref.current = next;
+      setWorkspace(next);
+    }
+    return next;
+  }, []);
+  return { workspace, dispatch, current: () => ref.current as WorkspaceState };
+}
+
 const TWO_COLUMNS = '(min-width: 920px)';
 const isStacked = (): boolean => !window.matchMedia(TWO_COLUMNS).matches;
-/** Calls `changed` whenever the panes switch between one and two columns. */
 function onLayoutChange(changed: () => void): () => void {
   const query = window.matchMedia(TWO_COLUMNS);
   query.addEventListener('change', changed);
   return () => query.removeEventListener('change', changed);
 }
-/** Whether an element's bottom edge is inside the visible area. In one column only Copy draft's own status line comes after it. */
 function inSight(element: Element): boolean {
   return element.getBoundingClientRect().bottom <= document.documentElement.clientHeight;
 }
 
-/**
- * From the UI review (the owner's choice, 2026-11-26): in one column a new draft can
- * arrive below the visible area. Then the status line says where it is, until Copy draft first comes
- * into sight or the layout changes. Measured before paint, so the line changes once when the draft arrives.
- */
 function useDraftBelow(draftHandle: string | null): boolean {
   const [below, setBelow] = useState<string | null>(null);
   useLayoutEffect(() => {
@@ -124,7 +131,6 @@ function useDraftBelow(draftHandle: string | null): boolean {
       return;
     }
     setBelow(draftHandle);
-    // Once Copy draft has been in sight the words have done their job; a change of layout ends them too.
     const seen = new IntersectionObserver(() => inSight(copy) && setBelow(null), { threshold: [0, 1] });
     seen.observe(copy);
     const stopFollowing = onLayoutChange(() => setBelow(null));
@@ -136,14 +142,12 @@ function useDraftBelow(draftHandle: string | null): boolean {
   return draftHandle !== null && below === draftHandle;
 }
 
-/** A capture ending that arrived while the start was still pending. */
 interface EarlyEnd {
   readonly handle: string;
   readonly reason: CaptureEndReason;
   readonly now: number;
 }
 
-/** The recorder's UI state, with a ref so async results act on the latest state. */
 function useRecorder() {
   const ref = useRef<RecorderState>(createRecorder());
   const [rec, setRec] = useState(ref.current);
@@ -158,23 +162,67 @@ function useRecorder() {
   return { rec, send, current: () => ref.current };
 }
 
+/** Geometric Anvil mark rendered inline (strict-CSP safe, zero external requests). */
+function AnvilMark() {
+  return (
+    <span className="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M4 8h16l-2 4h-3l2 6H7l2-6H6L4 8Z" />
+        <path d="M2 8h4" />
+        <path d="M5 20h14" />
+      </svg>
+    </span>
+  );
+}
+
+/** Inline settings gear icon (strict-CSP safe, zero external requests). */
+function SettingsIcon() {
+  return (
+    <svg className="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </svg>
+  );
+}
+
 export function Composer({ api, session, early }: { readonly api: DesktopApi | null; readonly session: SessionInit; readonly early?: EarlyEvents }) {
   const { state, kind, filled, apply, latest } = useSession(api, session, early);
-  const draftBelow = useDraftBelow(state.draft?.draftHandle ?? null);
+  const { workspace, dispatch, current: latestWorkspace } = useWorkspace();
+  const currentMemo = activeMemo(workspace);
+  const selectedOut = activeOutput(currentMemo);
+  const profiles = allProfiles(workspace);
+  const targets = allTargets(workspace);
+  const [draftOwnerMemoId, setDraftOwnerMemoId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
   const importing = useRef(false);
   const { rec, send, current } = useRecorder();
   const capture = api !== null && (session.actions ?? []).includes('capture');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('compose');
+  const lastRecordedJobId = useRef<string | null>(null);
+  const pendingProfileMeta = useRef<{
+    readonly memoId: string;
+    readonly profileId: string;
+    readonly profileLabel: string;
+    readonly userSteering: string;
+    readonly transcriptSnapshot: string;
+    readonly steeringSnapshot: string;
+  } | null>(null);
+  const sessionDraftOwned =
+    state.draft !== null &&
+    (draftOwnerMemoId === currentMemo.id ||
+      (state.draft.jobId !== lastRecordedJobId.current && (pendingProfileMeta.current?.memoId ?? currentMemo.id) === currentMemo.id));
+  const activeDraftHandle = selectedOut?.draftHandle ?? (sessionDraftOwned ? (state.draft?.draftHandle ?? null) : null);
+  const draftBelow = useDraftBelow(activeDraftHandle);
+
   const envelope = () => {
     const { sessionId, epoch } = latest();
     return { v: CONTRACT_VERSION, sessionId, epoch } as const;
   };
 
-  // An ending can arrive before the start's reply (a port that ends at once); it is applied when the handle is known.
   const earlyEnd = useRef<EarlyEnd | null>(null);
 
   useEffect(() => {
     if (api === null || !capture) return;
-    // Reading the permission state never prompts (Packet E3). At load it only explains a blocked microphone up front.
     void api.microphoneStatus(envelope()).then((r) => r.ok && send({ type: 'mic.status', microphone: r.value.microphone }));
     return api.onEvent((event) => {
       if (event.type !== 'capture.ended') return;
@@ -182,20 +230,173 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
       if (current().phase === 'starting') earlyEnd.current = end;
       else send({ type: 'ended', ...end });
     });
-    // envelope reads the latest session through a ref, so it is not a dependency.
   }, [api, capture, send]);
+
   const [scaleIndex, setScaleIndex] = useState(DEFAULT_SCALE_INDEX);
   const [audio, setAudio] = useState<{ token: string; summary: AudioSummary } | null>(null);
   const [audioNote, setAudioNote] = useState<string | null>(null);
+  const [sendConfirmed, setSendConfirmed] = useState(false);
+  const [confirmingSend, setConfirmingSend] = useState(false);
   const offered = new Set(session.actions ?? []);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--text-scale', String(TEXT_SCALES[scaleIndex]));
   }, [scaleIndex]);
 
-  /** Opens the native chooser; only a chosen file changes anything. */
+  useEffect(() => {
+    const memo = activeMemo(latestWorkspace());
+    if (state.transcript !== memo.transcript) {
+      dispatch({
+        type: 'memo.syncEditor',
+        transcript: state.transcript,
+        rawTranscript: filled ? state.transcript : undefined,
+        now: Date.now(),
+      });
+    }
+  }, [state.transcript, filled, dispatch, latestWorkspace]);
+
+  useEffect(() => {
+    const draft = state.draft;
+    if (draft === null || draft.jobId === lastRecordedJobId.current) return;
+    lastRecordedJobId.current = draft.jobId;
+    const currentSession = latest();
+    const fallbackMemo = activeMemo(latestWorkspace());
+    const meta = pendingProfileMeta.current ?? {
+      memoId: fallbackMemo.id,
+      profileId: FREEFORM_PROFILE_ID,
+      profileLabel: 'Freeform',
+      userSteering: fallbackMemo.steering,
+      transcriptSnapshot: currentSession.transcript,
+      steeringSnapshot: currentSession.steering,
+    };
+    setDraftOwnerMemoId(meta.memoId);
+    dispatch({
+      type: 'memo.recordOutput',
+      now: Date.now(),
+      output: {
+        id: `out-${draft.jobId}`,
+        jobId: draft.jobId,
+        draftHandle: draft.draftHandle,
+        profileId: meta.profileId,
+        profileLabel: meta.profileLabel,
+        steering: meta.userSteering,
+        mode: draft.mode,
+        identity: draft.identity,
+        text: draft.text,
+        sourceRevision: draft.sourceRevision,
+        steeringRevision: draft.steeringRevision,
+        transcriptSnapshot: meta.transcriptSnapshot,
+        steeringSnapshot: meta.steeringSnapshot,
+        createdAt: Date.now(),
+      },
+    });
+  }, [state.draft, dispatch, latest, latestWorkspace]);
+
+  const syncEffectiveSteering = useCallback(
+    (nextWorkspace: WorkspaceState) => {
+      const memo = activeMemo(nextWorkspace);
+      const profile = findProfile(nextWorkspace, memo.selectedProfileId);
+      const composed = composeRewriteSteering(profile, memo.steering);
+      apply({ type: 'edit.steering', text: composed });
+    },
+    [apply],
+  );
+
+  const editTranscript = (text: string) => {
+    apply({ type: 'edit.transcript', text });
+    dispatch({ type: 'memo.syncEditor', transcript: text, now: Date.now() });
+  };
+
+  const editSteering = (text: string) => {
+    const next = dispatch({ type: 'memo.syncEditor', steering: text, now: Date.now() });
+    syncEffectiveSteering(next);
+  };
+
+  const selectProfile = (profileId: string) => {
+    const next = dispatch({ type: 'memo.syncEditor', selectedProfileId: profileId, now: Date.now() });
+    syncEffectiveSteering(next);
+  };
+
+  const workspaceLocked =
+    state.pending !== null ||
+    state.transcription !== null ||
+    state.abandoned.length > 0 ||
+    state.candidate !== null ||
+    confirmingSend ||
+    recorderBusy(rec) ||
+    outcomeGated(state);
+
+  const loadMemoIntoSession = (nextWorkspace: WorkspaceState) => {
+    const memo = activeMemo(nextWorkspace);
+    apply({ type: 'edit.transcript', text: memo.transcript });
+    syncEffectiveSteering(nextWorkspace);
+    setAudio(null);
+    setAudioNote(null);
+    setConfirmingSend(false);
+    setCopyFeedback(null);
+  };
+
+  const handleNewMemo = () => {
+    if (workspaceLocked) return;
+    const next = dispatch({ type: 'memo.new', id: crypto.randomUUID(), now: Date.now() });
+    loadMemoIntoSession(next);
+    setActiveTab('compose');
+  };
+
+  const handleOpenMemo = (memoId: string) => {
+    if (memoId !== workspace.activeMemoId) {
+      if (workspaceLocked) return;
+      const next = dispatch({ type: 'memo.select', memoId });
+      loadMemoIntoSession(next);
+    }
+    setActiveTab('compose');
+  };
+
+  const handleDeleteMemo = (memoId: string) => {
+    if (workspaceLocked) return;
+    if (draftOwnerMemoId === memoId) setDraftOwnerMemoId(null);
+    const next = dispatch({ type: 'memo.delete', memoId, fallbackId: crypto.randomUUID(), now: Date.now() });
+    loadMemoIntoSession(next);
+  };
+
+  const handleCreateProfile = (input: ProfileInput): boolean => {
+    const next = dispatch({ type: 'profile.create', input });
+    return next.lastError === null;
+  };
+
+  const handleUpdateProfile = (id: string, label: string, description: string, prompt: string): boolean => {
+    const next = dispatch({ type: 'profile.update', id, label, description, prompt });
+    if (next.lastError === null && activeMemo(next).selectedProfileId === id) syncEffectiveSteering(next);
+    return next.lastError === null;
+  };
+
+  const handleDeleteProfile = (id: string) => {
+    const next = dispatch({ type: 'profile.delete', id });
+    syncEffectiveSteering(next);
+  };
+
+  const handleDuplicateProfile = (sourceId: string) => {
+    dispatch({ type: 'profile.duplicate', sourceId });
+  };
+
+  const handleSaveConnection = (connectionMode: ConnectionMode, serverUrl: string) => {
+    dispatch({ type: 'settings.connection', connectionMode, serverUrl });
+  };
+
+  const handleSelectTarget = (targetId: string) => {
+    dispatch({ type: 'settings.selectTarget', targetId });
+  };
+
+  const handleAddTarget = (input: TargetInput): boolean => {
+    const next = dispatch({ type: 'settings.addTarget', input });
+    return next.lastError === null;
+  };
+
+  const handleDeleteTarget = (targetId: string) => {
+    dispatch({ type: 'settings.deleteTarget', targetId });
+  };
+
   const importAudio = async () => {
-    // One dialog per click: a second press while it is open does nothing. A recording on screen comes first.
     if (api === null || importing.current || recorderBusy(current())) return;
     importing.current = true;
     const { sessionId, epoch } = latest();
@@ -210,44 +411,40 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
       return;
     }
     if (result.value.status === 'cancelled') {
-      setAudioNote(null); // closing the dialog is a fresh start, not an error
+      setAudioNote(null);
       return;
     }
     if (result.value.status === 'already_open') {
       setAudioNote('A file chooser is already open.');
       return;
     }
-    takeAudio(result.value.assetToken, result.value.summary);
+    takeAudio(result.value.assetToken, result.value.summary, 'desktop_import');
   };
 
-  /** New audio from a file or a recording replaces the old, as main already did. */
-  const takeAudio = (assetToken: string, summary: AudioSummary) => {
+  const takeAudio = (assetToken: string, summary: AudioSummary, origin: MemoOrigin) => {
     apply({ type: 'audio.chosen', assetToken });
+    dispatch({ type: 'memo.syncEditor', origin, now: Date.now() });
     setAudio({ token: assetToken, summary });
     setAudioNote(null);
   };
 
-  /** Asks main to start the app's one capture; main prompts only if the OS never asked. */
   const beginCapture = async () => {
     if (api === null) return;
     earlyEnd.current = null;
     const result = await api.startCapture(envelope());
     const next = send({ type: 'start.result', result, now: Date.now() });
-    const end = earlyEnd.current as EarlyEnd | null; // set by the event listener during the await
+    const end = earlyEnd.current as EarlyEnd | null;
     earlyEnd.current = null;
     if (end !== null && end.handle === next.handle) send({ type: 'ended', ...end });
   };
 
-  /** Runs a recorder step and reports whether it moved into "starting" just now. */
   const reachesStart = (action: RecorderAction) => {
     const before = current().phase;
     return before !== 'starting' && send(action).phase === 'starting';
   };
 
-  /** Record reads the permission state afresh (never prompting), then explains unless it is already decided. */
   const record = async () => {
     const phase = current().phase;
-    // Recording again is allowed while a kept recording waits for confirmation; it drops the prompt.
     if (api === null || (phase !== 'idle' && phase !== 'confirming') || send({ type: 'record' }).phase !== 'checking') return;
     const read = await api.microphoneStatus(envelope()).catch(() => null);
     if (reachesStart({ type: 'mic.checked', microphone: read?.ok === true ? read.value.microphone : null })) void beginCapture();
@@ -261,15 +458,12 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
     const before = current();
     if (api === null || before.handle === null || send({ type: 'stop' }) === before) return;
     const result = await api.stopCapture({ ...envelope(), captureHandle: before.handle });
-    // Stop keeps the audio but never sends it anywhere: transcribing waits for a second, deliberate click
-    // (owner decision 2026-11-18).
-    if (result.ok && result.value.status === 'chosen') takeAudio(result.value.assetToken, result.value.summary);
+    if (result.ok && result.value.status === 'chosen') takeAudio(result.value.assetToken, result.value.summary, 'desktop_mic');
     send({ type: 'stop.result', result, ask: canTranscribeAudio() });
   };
 
   const canTranscribeAudio = () => api !== null && offered.has('transcribe') && latest().transcribeRoute !== null;
 
-  /** The second click: transcribe exactly the kept recording, under the usual rules (blockers, Replace). */
   const confirmTranscription = () => {
     const kept = current().keptAsset;
     if (kept === null || current().phase !== 'confirming') return;
@@ -277,16 +471,14 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
       send({ type: 'confirm.drop' });
       return;
     }
-    if (transcribeBlocker(latest()) !== null) return; // the button says why it waits
+    if (transcribeBlocker(latest()) !== null) return;
     send({ type: 'confirm.transcribe' });
     transcribe();
   };
 
-  // A confirmation is only for the kept recording: other audio, or a transcription started another way, ends it.
   useEffect(() => {
     const moved = state.selectedAsset !== rec.keptAsset || state.transcription !== null;
     if (rec.phase === 'confirming' && moved) send({ type: 'confirm.drop' });
-    // "Nothing was sent" stops being true once that recording is sent or replaced.
     if (rec.phase === 'idle' && rec.note?.kind === 'waiting' && moved) send({ type: 'note.clear' });
   }, [rec.phase, rec.note, rec.keptAsset, state.selectedAsset, state.transcription, send]);
 
@@ -311,17 +503,30 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
     if (request !== null && request.clientRequestId === clientRequestId) void api?.transcribe(request);
   };
 
-  // The local base rewrite route's consent step (sendConsent.ts): before text first leaves the app, ask once per session.
-  const [sendConfirmed, setSendConfirmed] = useState(false);
-  const [confirmingSend, setConfirmingSend] = useState(false);
-  const requestRewrite = () => {
-    if (needsSendConfirmation(state.route, sendConfirmed)) setConfirmingSend(true);
+  const rewrite = useCallback(() => {
+    const memo = activeMemo(latestWorkspace());
+    const profile = findProfile(latestWorkspace(), memo.selectedProfileId);
+    const currentSession = latest();
+    pendingProfileMeta.current = {
+      memoId: memo.id,
+      profileId: profile?.id ?? FREEFORM_PROFILE_ID,
+      profileLabel: profile?.label ?? 'Freeform',
+      userSteering: memo.steering,
+      transcriptSnapshot: currentSession.transcript,
+      steeringSnapshot: currentSession.steering,
+    };
+    const clientRequestId = crypto.randomUUID();
+    const request = rewriteRequest(apply({ type: 'rewrite.request', clientRequestId }));
+    if (request !== null && request.clientRequestId === clientRequestId) void api?.rewrite(request);
+  }, [api, apply, latest, latestWorkspace]);
+
+  const requestRewrite = useCallback(() => {
+    if (needsSendConfirmation(latest().route, sendConfirmed)) setConfirmingSend(true);
     else rewrite();
-  };
-  // After either answer, focus goes to the status line, not Rewrite: a repeated Enter must not send or reopen.
+  }, [latest, rewrite, sendConfirmed]);
+
   const focusStatus = () => document.getElementById('source-status')?.focus();
   const confirmSend = () => {
-    // A send that cannot happen records no consent; the confirmation stays open and says why.
     if (!canConfirmSend(rewriteBlocker(latest()))) return;
     setSendConfirmed(true);
     setConfirmingSend(false);
@@ -333,14 +538,6 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
     focusStatus();
   };
 
-  const rewrite = () => {
-    const clientRequestId = crypto.randomUUID();
-    const request = rewriteRequest(apply({ type: 'rewrite.request', clientRequestId }));
-    // Main answers with events, refusals included, so the result is not needed here.
-    if (request !== null && request.clientRequestId === clientRequestId) void api?.rewrite(request);
-  };
-
-  /** Cancels whichever job is running: a rewrite or a transcription. */
   const cancel = () => {
     const { pending, transcription, sessionId, epoch } = latest();
     if (pending !== null) {
@@ -352,50 +549,42 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
     }
   };
 
-  // The Inspect step (the local base rewrite route): what is known about an unknown outcome, and one explicit Acknowledge.
   const [inspectOpen, setInspectOpen] = useState(false);
   const [ackStatus, setAckStatus] = useState<AcknowledgeStatus>('idle');
   const acknowledging = useRef(false);
   const gated = outcomeGated(state);
   const openInspect = () => {
     setAckStatus('idle');
-    setInspectOpen(true); // the panel moves focus to its heading
+    setInspectOpen(true);
   };
-  /** Focus is on Inspect (its button or panel), or fell to the page when they went away. */
   const focusOnInspect = () => {
     const active = document.activeElement;
     return active === null || active === document.body || active.id === 'inspect-button' || document.getElementById('inspect-panel')?.contains(active) === true;
   };
   const closeInspect = () => {
     setInspectOpen(false);
-    // Back to the action that opened it; it may be gone if the gate cleared meanwhile.
     (document.getElementById('inspect-button') ?? document.getElementById('source-status'))?.focus();
   };
   const acknowledge = async (jobId: string) => {
-    // One acknowledgment at a time: a second press (a double click or held Enter) while one is in flight does nothing.
     if (api === null || acknowledging.current) return;
     acknowledging.current = true;
     setAckStatus('sending');
     let result: Awaited<ReturnType<DesktopApi['acknowledgeOutcome']>>;
     try {
-      // A fresh request ID per click: main refuses a reused one, and never replays an acknowledgment.
       result = await api.acknowledgeOutcome({ ...envelope(), clientRequestId: crypto.randomUUID(), jobId });
     } finally {
       acknowledging.current = false;
     }
     if (!result.ok) {
-      setAckStatus('failed'); // focus stays on Acknowledge; the panel says new work stays paused
+      setAckStatus('failed');
       return;
     }
     const move = focusOnInspect();
     setAckStatus('idle');
     setInspectOpen(false);
-    // The status line says the gate cleared once main's events arrive. Focus moves there only from Inspect itself,
-    // never out of the editor the user went back to while waiting.
     if (move) focusStatus();
   };
-  // The gate opened (main's events after an acknowledgment, a reconcile, another window): close Inspect, and if focus
-  // was on it, or fell to the page when its button went away, put it on the status line, which says so.
+
   const wasGated = useRef(gated);
   useEffect(() => {
     const reopened = wasGated.current && !gated;
@@ -404,19 +593,48 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
     if (inspectOpen) setInspectOpen(false);
     if (focusOnInspect()) focusStatus();
   }, [gated, inspectOpen]);
+
   const inspectRoutes = (session.routes ?? []).map((r) => ({ routeKey: r.routeKey, label: r.label, identity: r.identity, locationClass: r.locationClass }));
   const reported = new Set(state.outcomes.map((o) => `${o.kind}:${o.jobId}`));
 
-  /** Explicit copy of the shown draft; main holds the text and writes the clipboard. */
-  const copy = async (): Promise<CopyOutcome> => {
-    const { sessionId, epoch } = latest();
-    const eligibility = copyEligibility(latest());
-    if (api === null || !eligibility.allowed) return 'failed';
-    const result = await api.copyDraft({ v: CONTRACT_VERSION, sessionId, epoch, draftHandle: eligibility.draftHandle });
-    // Main refuses a handle it no longer holds; a clipboard failure is an unknown outcome and can be retried.
-    if (result.ok) return 'copied';
-    return result.code === 'denied' ? 'expired' : 'failed';
-  };
+  const copy = useCallback(
+    async (draftHandle: string): Promise<CopyOutcome> => {
+      const { sessionId, epoch } = latest();
+      let outcome: CopyOutcome = 'failed';
+      if (api !== null) {
+        const result = await api.copyDraft({ v: CONTRACT_VERSION, sessionId, epoch, draftHandle });
+        outcome = result.ok ? 'copied' : result.code === 'denied' ? 'expired' : 'failed';
+      }
+      setCopyFeedback({ handle: draftHandle, outcome });
+      return outcome;
+    },
+    [api, latest],
+  );
+
+  // Ergonomic keyboard shortcuts in Compose: Cmd/Ctrl+Enter to Rewrite, Cmd/Ctrl+Shift+C to Copy draft.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (activeTab !== 'compose' || !(event.metaKey || event.ctrlKey)) return;
+      if (event.key === 'Enter' && !confirmingSend) {
+        if (rewriteBlocker(latest()) === null) {
+          event.preventDefault();
+          requestRewrite();
+        }
+      } else if (event.shiftKey && event.key.toLowerCase() === 'c') {
+        const memo = activeMemo(latestWorkspace());
+        const out = activeOutput(memo);
+        const eligibility = copyEligibility(latest());
+        const ownedSessionHandle = draftOwnerMemoId === memo.id && eligibility.allowed ? eligibility.draftHandle : null;
+        const handle = out?.draftHandle ?? ownedSessionHandle;
+        if (handle !== null && api !== null) {
+          event.preventDefault();
+          void copy(handle);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, api, confirmingSend, copy, draftOwnerMemoId, latest, latestWorkspace, requestRewrite]);
 
   const route = state.route;
   const atSmallest = scaleIndex === 0;
@@ -424,92 +642,187 @@ export function Composer({ api, session, early }: { readonly api: DesktopApi | n
   return (
     <div className="app">
       <header className="toolbar">
-        <h1>Session</h1>
-        <p className="route-summary">{route === null ? 'No processing route' : (session.routeLabel ?? modeLabel(route.mode))}</p>
-        {/* aria-disabled, like Rewrite: native disabled would drop keyboard focus at either end of the range. */}
-        <div className="text-size" role="group" aria-label="Text size">
+        <div className="brand-group">
+          <AnvilMark />
+          <div className="brand-title">
+            <h1>Anvil Scribe</h1>
+            <p className="route-summary" data-mode={route === null ? 'none' : route.mode}>
+              <span className="route-dot" aria-hidden="true" />
+              {route === null ? 'No processing route' : (session.routeLabel ?? modeLabel(route.mode))}
+            </p>
+          </div>
+        </div>
+
+        <nav className="nav-tabs" role="tablist" aria-label="Workspace views">
           <button
             type="button"
-            aria-label="A− Decrease text size"
-            aria-disabled={atSmallest}
-            onClick={() => !atSmallest && setScaleIndex((i) => Math.max(0, i - 1))}
+            role="tab"
+            className="nav-tab"
+            aria-selected={activeTab === 'compose'}
+            onClick={() => setActiveTab('compose')}
           >
-            A−
+            Compose
           </button>
           <button
             type="button"
-            aria-label="A+ Increase text size"
-            aria-disabled={atLargest}
-            onClick={() => !atLargest && setScaleIndex((i) => Math.min(TEXT_SCALES.length - 1, i + 1))}
+            role="tab"
+            className="nav-tab"
+            aria-selected={activeTab === 'history'}
+            onClick={() => setActiveTab('history')}
           >
-            A+
+            {`History (${workspace.memos.length})`}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="nav-tab"
+            aria-selected={activeTab === 'profiles'}
+            onClick={() => setActiveTab('profiles')}
+          >
+            {`Profiles (${profiles.length})`}
+          </button>
+        </nav>
+
+        <div className="toolbar-controls">
+          <button
+            type="button"
+            className={activeTab === 'settings' ? 'compact settings-trigger active' : 'compact settings-trigger'}
+            aria-pressed={activeTab === 'settings'}
+            onClick={() => setActiveTab((prev) => (prev === 'settings' ? 'compose' : 'settings'))}
+          >
+            <SettingsIcon />
+            Settings
           </button>
         </div>
       </header>
-      <main className="panes">
-        <TranscriptPane
-          state={state}
-          kind={kind}
-          filled={filled}
-          audio={{
-            canImport: api !== null && offered.has('chooseAudio'),
-            canTranscribe: api !== null && offered.has('transcribe') && state.transcribeRoute !== null,
-            summary: audio?.token === state.selectedAsset ? audio.summary : null,
-            note: audioNote,
-            recorder: capture
-              ? {
-                  state: rec,
-                  onRecord: () => void record(),
-                  onContinue: continueRecording,
-                  onDismiss: () => send({ type: 'explain.dismiss' }),
-                  onStop: () => void stopRecording(),
-                  onDiscard: () => void discardRecording(),
-                  onRecheck: recheckMicrophone,
-                  onConfirm: confirmTranscription,
-                  onDecline: () => send({ type: 'confirm.dismiss' }),
-                  confirmTarget: state.transcribeRoute === null ? '' : `${modeLabel(state.transcribeRoute.mode)} · ${state.transcribeRoute.identity}`,
-                  confirmBlocker: rec.phase === 'confirming' ? transcribeBlocker(state) : null,
-                }
-              : null,
-            recording: recorderBusy(rec),
-            onImport: () => void importAudio(),
-            onTranscribe: transcribe,
-            onReplace: () => apply({ type: 'candidate.replace' }),
-            onKeep: () => apply({ type: 'candidate.keep' }),
-          }}
-          onTranscript={(text) => apply({ type: 'edit.transcript', text })}
-          onSteering={(text) => apply({ type: 'edit.steering', text })}
-          onRewrite={requestRewrite}
-          onCancel={cancel}
-          draftBelow={draftBelow}
-          sendConfirm={
-            confirmingSend && state.route !== null
-              ? {
-                  label: session.routeLabel ?? modeLabel(state.route.mode),
-                  identity: state.route.identity,
-                  destination: destinationText(session.routeLocationClass),
-                  blocker: rewriteBlocker(state),
-                  onSend: confirmSend,
-                  onDecline: declineSend,
-                }
-              : null
-          }
-          inspect={
-            gated
-              ? {
-                  open: inspectOpen,
-                  onOpen: openInspect,
-                  onClose: closeInspect,
-                  entries: state.outcomes.map((o) => inspectFacts(o, inspectRoutes, Date.now())),
-                  missing: state.unresolved.some((ref) => ref.jobId === null || !reported.has(`${ref.kind}:${ref.jobId}`)),
-                  status: ackStatus,
-                  onAcknowledge: (jobId) => void acknowledge(jobId),
-                }
-              : null
-          }
-        />
-        <DraftPane state={state} onCopy={api === null ? null : copy} />
-      </main>
+
+      {activeTab === 'compose' ? (
+        <main className="panes">
+          <TranscriptPane
+            state={state}
+            kind={kind}
+            filled={filled}
+            origin={currentMemo.origin}
+            trainingExcluded={isTrainingExcluded(currentMemo)}
+            profiles={profiles}
+            selectedProfileId={currentMemo.selectedProfileId}
+            targets={targets}
+            selectedTargetId={workspace.settings.selectedTargetId}
+            userSteering={currentMemo.steering}
+            onSelectProfile={selectProfile}
+            onSelectTarget={handleSelectTarget}
+            audio={{
+              canImport: api !== null && offered.has('chooseAudio'),
+              canTranscribe: api !== null && offered.has('transcribe') && state.transcribeRoute !== null,
+              summary: audio?.token === state.selectedAsset ? audio.summary : null,
+              note: audioNote,
+              recorder: capture
+                ? {
+                    state: rec,
+                    onRecord: () => void record(),
+                    onContinue: continueRecording,
+                    onDismiss: () => send({ type: 'explain.dismiss' }),
+                    onStop: () => void stopRecording(),
+                    onDiscard: () => void discardRecording(),
+                    onRecheck: recheckMicrophone,
+                    onConfirm: confirmTranscription,
+                    onDecline: () => send({ type: 'confirm.dismiss' }),
+                    confirmTarget: state.transcribeRoute === null ? '' : `${modeLabel(state.transcribeRoute.mode)} · ${state.transcribeRoute.identity}`,
+                    confirmBlocker: rec.phase === 'confirming' ? transcribeBlocker(state) : null,
+                  }
+                : null,
+              recording: recorderBusy(rec),
+              onImport: () => void importAudio(),
+              onTranscribe: transcribe,
+              onReplace: () => apply({ type: 'candidate.replace' }),
+              onKeep: () => apply({ type: 'candidate.keep' }),
+            }}
+            onTranscript={editTranscript}
+            onSteering={editSteering}
+            onRewrite={requestRewrite}
+            onCancel={cancel}
+            draftBelow={draftBelow}
+            sendConfirm={
+              confirmingSend && state.route !== null
+                ? {
+                    label: session.routeLabel ?? modeLabel(state.route.mode),
+                    identity: state.route.identity,
+                    destination: destinationText(session.routeLocationClass),
+                    blocker: rewriteBlocker(state),
+                    onSend: confirmSend,
+                    onDecline: declineSend,
+                  }
+                : null
+            }
+            inspect={
+              gated
+                ? {
+                    open: inspectOpen,
+                    onOpen: openInspect,
+                    onClose: closeInspect,
+                    entries: state.outcomes.map((o) => inspectFacts(o, inspectRoutes, Date.now())),
+                    missing: state.unresolved.some((ref) => ref.jobId === null || !reported.has(`${ref.kind}:${ref.jobId}`)),
+                    status: ackStatus,
+                    onAcknowledge: (jobId) => void acknowledge(jobId),
+                  }
+                : null
+            }
+          />
+          <DraftPane
+            state={state}
+            outputs={currentMemo.outputs}
+            selectedOutput={selectedOut}
+            sessionDraftOwned={sessionDraftOwned}
+            copyFeedback={copyFeedback}
+            onSelectOutput={(outputId) => dispatch({ type: 'memo.selectOutput', outputId })}
+            onCopy={api === null ? null : copy}
+          />
+        </main>
+      ) : activeTab === 'history' ? (
+        <main>
+          <HistoryView
+            workspace={workspace}
+            locked={workspaceLocked}
+            onNewMemo={handleNewMemo}
+            onOpenMemo={handleOpenMemo}
+            onDeleteMemo={handleDeleteMemo}
+            onSearch={(query) => dispatch({ type: 'search.set', query })}
+          />
+        </main>
+      ) : activeTab === 'profiles' ? (
+        <main>
+          <ProfilesView
+            workspace={workspace}
+            selectedProfileId={currentMemo.selectedProfileId}
+            onUseProfile={(profileId) => {
+              selectProfile(profileId);
+              setActiveTab('compose');
+            }}
+            onCreateProfile={handleCreateProfile}
+            onUpdateProfile={handleUpdateProfile}
+            onDeleteProfile={handleDeleteProfile}
+            onDuplicateProfile={handleDuplicateProfile}
+            onClearError={() => dispatch({ type: 'error.clear' })}
+          />
+        </main>
+      ) : (
+        <main>
+          <SettingsView
+            workspace={workspace}
+            textScalePercent={Math.round((TEXT_SCALES[scaleIndex] ?? 1) * 100)}
+            atSmallest={atSmallest}
+            atLargest={atLargest}
+            onDecreaseText={() => setScaleIndex((i) => Math.max(0, i - 1))}
+            onIncreaseText={() => setScaleIndex((i) => Math.min(TEXT_SCALES.length - 1, i + 1))}
+            onSaveConnection={handleSaveConnection}
+            onSelectTarget={handleSelectTarget}
+            onAddTarget={handleAddTarget}
+            onDeleteTarget={handleDeleteTarget}
+            onClearError={() => dispatch({ type: 'error.clear' })}
+            onDone={() => setActiveTab('compose')}
+          />
+        </main>
+      )}
     </div>
   );
 }

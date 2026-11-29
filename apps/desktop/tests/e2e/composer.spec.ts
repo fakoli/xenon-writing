@@ -149,7 +149,7 @@ async function open(page: Page, opts: { bridge?: boolean; mic?: string; routes?:
     });
   }
   await page.goto(`${ORIGIN}/index.html`);
-  await expect(page.getByRole('heading', { name: 'Session' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Anvil Scribe' })).toBeVisible();
   return { errors, offsite };
 }
 
@@ -170,7 +170,16 @@ const recordStatus = (page: Page) => page.locator('#record-status');
 const explanation = (page: Page) => page.getByRole('region', { name: 'Before you record' });
 const confirmation = (page: Page) => page.getByRole('region', { name: 'Transcribe this recording?' });
 const confirmButton = (page: Page) => page.getByRole('button', { name: 'Transcribe recording' });
+const settingsButton = (page: Page) => page.getByRole('button', { name: 'Settings' });
 const win = <T,>(page: Page, key: string) => page.evaluate((k) => (window as Win)[k], key) as Promise<T>;
+
+/** Opens Settings, scales text to the maximum (200%), and returns to Compose. */
+async function scaleTextToMax(page: Page) {
+  await settingsButton(page).click();
+  const bigger = page.getByRole('button', { name: 'Increase text size' });
+  while ((await bigger.getAttribute('aria-disabled')) !== 'true') await bigger.click();
+  await page.getByRole('button', { name: 'Done' }).click();
+}
 
 /** Record → (explanation) → Continue, ending in a recording on screen. */
 async function startRecording(page: Page) {
@@ -234,8 +243,22 @@ test('keyboard-only journey from empty session to a reviewable draft', async ({ 
   await expect(preview(page)).toHaveText('Nothing generated yet');
   await expect(page.locator('.identity')).toHaveText('Model: fixture-v1 (synthetic)');
 
-  // Logical order: text size, audio, transcript, steering, rewrite, cancel, preview, copy.
-  const order = ['A− Decrease text size', 'A+ Increase text size', 'Import audio', 'Record', 'Transcribe', 'Transcript', 'Steering (optional)', 'Rewrite', 'Cancel'];
+  // Logical order: top view tabs, Settings, audio, profile & model dropdowns, transcript, steering, rewrite, cancel, preview, copy.
+  const order = [
+    'Compose',
+    'History (1)',
+    'Profiles (8)',
+    'Settings',
+    'Import audio',
+    'Record',
+    'Transcribe',
+    'Profile',
+    'Model',
+    'Transcript',
+    'Steering (optional)',
+    'Rewrite',
+    'Cancel',
+  ];
   for (const name of order) {
     await page.keyboard.press('Tab');
     await expect(page.locator(':focus')).toHaveAccessibleName(name);
@@ -353,20 +376,25 @@ test('draft text containing markup is shown as text, not rendered', async ({ pag
   expect(await page.evaluate(() => (window as Win).__pwned)).toBeUndefined();
 });
 
-test('A− and A+ scale text within bounds', async ({ page }) => {
+test('A− and A+ inside Settings scale text within bounds', async ({ page }) => {
   await open(page);
-  const size = () => transcript(page).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
-  expect(await size()).toBe(20);
+  const rootSize = () => page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+  const editorSize = () => transcript(page).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(await editorSize()).toBe(20);
+  await settingsButton(page).click();
   const bigger = page.getByRole('button', { name: 'Increase text size' });
   const smaller = page.getByRole('button', { name: 'Decrease text size' });
   await bigger.click();
-  expect(await size()).toBeGreaterThan(20);
+  expect(await rootSize()).toBeGreaterThan(16);
   for (let i = 0; i < 10; i++) if (await bigger.isEnabled()) await bigger.click();
   await expect(bigger).toBeDisabled();
-  expect(await size()).toBe(40);
+  await page.getByRole('button', { name: 'Done' }).click();
+  expect(await editorSize()).toBe(40);
+  await settingsButton(page).click();
   for (let i = 0; i < 10; i++) if (await smaller.isEnabled()) await smaller.click();
   await expect(smaller).toBeDisabled();
-  expect(await size()).toBe(17.5);
+  await page.getByRole('button', { name: 'Done' }).click();
+  expect(await editorSize()).toBe(17.5);
 });
 
 test('a refused or rejected rewrite says what to do next, with the same verb as transcription', async ({ page }) => {
@@ -385,7 +413,8 @@ test('a refused or rejected rewrite says what to do next, with the same verb as 
 
 test('A− and A+ keep keyboard focus at the ends of the range, and do nothing there', async ({ page }) => {
   await open(page);
-  const size = () => transcript(page).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  await settingsButton(page).click();
+  const rootSize = () => page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
   const bigger = page.getByRole('button', { name: 'Increase text size' });
   const smaller = page.getByRole('button', { name: 'Decrease text size' });
   await bigger.focus();
@@ -394,9 +423,9 @@ test('A− and A+ keep keyboard focus at the ends of the range, and do nothing t
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await expect(bigger).toBeFocused();
   await expect(bigger).toHaveAttribute('aria-disabled', 'true');
-  expect(await size()).toBe(40);
+  expect(await rootSize()).toBe(32);
   await page.keyboard.press('Space');
-  expect(await size()).toBe(40);
+  expect(await rootSize()).toBe(32);
   await page.keyboard.press('Shift+Tab');
   await expect(smaller).toBeFocused();
   for (let i = 0; i < 8; i++) await page.keyboard.press('Enter');
@@ -404,7 +433,7 @@ test('A− and A+ keep keyboard focus at the ends of the range, and do nothing t
   await expect(smaller).toBeFocused();
   await expect(smaller).toHaveAttribute('aria-disabled', 'true');
   await expect(bigger).toHaveAttribute('aria-disabled', 'false');
-  expect(await size()).toBe(17.5);
+  expect(await rootSize()).toBe(14);
 });
 
 for (const scale of ['default', 'largest']) {
@@ -412,8 +441,7 @@ for (const scale of ['default', 'largest']) {
     await page.setViewportSize({ width: 320, height: 640 });
     await open(page);
     if (scale === 'largest') {
-      const bigger = page.getByRole('button', { name: 'Increase text size' });
-      while (await bigger.isEnabled()) await bigger.click();
+      await scaleTextToMax(page);
       // Gutters grow with the text but stay narrow here, so the large text keeps its column.
       expect(await page.locator('.app').evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft))).toBeLessThanOrEqual(16);
       expect(await transcript(page).evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft))).toBeLessThanOrEqual(8);
@@ -436,7 +464,7 @@ for (const scale of ['default', 'largest']) {
       return { sourceBottom: source.bottom, draftTop: draft.top };
     });
     expect(draftTop).toBeGreaterThanOrEqual(sourceBottom);
-    for (const name of ['Decrease text size', 'Increase text size', 'Import audio', 'Record', 'Transcribe', 'Rewrite', 'Cancel']) {
+    for (const name of ['Settings', 'Import audio', 'Record', 'Transcribe', 'Rewrite', 'Cancel']) {
       const button = page.getByRole('button', { name, exact: name === 'Record' }); // not "Recording…"
       await button.scrollIntoViewIfNeeded();
       await expect(button).toBeInViewport();
@@ -472,8 +500,7 @@ test('on a very wide window the content keeps a readable line length, and the ca
   expect(Math.abs(normal.left - normal.right), 'centered').toBeLessThanOrEqual(2);
   // At the largest text the cap is still 84rem, so it is wider in pixels.
   await page.setViewportSize({ width: 3840, height: 1080 });
-  const bigger = page.getByRole('button', { name: 'Increase text size' });
-  while (await bigger.isEnabled()) await bigger.click();
+  await scaleTextToMax(page);
   const largest = await measure();
   expect(largest.rem).toBeGreaterThan(normal.rem);
   expect(Math.abs(largest.width - 84 * largest.rem)).toBeLessThanOrEqual(1);
@@ -542,7 +569,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     // Available and unavailable (aria-disabled) buttons, and both editors.
     await expect(cancelButton(page)).toHaveAttribute('aria-disabled', 'true');
     await expect(transcribeButton(page)).toHaveAttribute('aria-disabled', 'true');
-    const controls = [importButton(page), rewriteButton(page), cancelButton(page), transcribeButton(page), page.getByRole('button', { name: 'A+' }), transcript(page), steering(page)];
+    const controls = [importButton(page), rewriteButton(page), cancelButton(page), transcribeButton(page), settingsButton(page), page.getByLabel('Profile'), page.getByLabel('Model'), transcript(page), steering(page)];
     for (const control of controls) {
       // Reach each control by keyboard so :focus-visible applies.
       await control.focus();
@@ -898,9 +925,8 @@ for (const width of [1280, 320]) {
     await expect(candidate(page)).toBeVisible();
     await recordButton(page).click();
     await expect(explanation(page)).toBeVisible();
-    const bigger = page.getByRole('button', { name: 'Increase text size' });
     for (const scale of ['default', 'largest']) {
-      if (scale === 'largest') while ((await bigger.getAttribute('aria-disabled')) !== 'true') await bigger.click();
+      if (scale === 'largest') await scaleTextToMax(page);
       const s = await typeSizes(page);
       expect(s.h3s, scale).toHaveLength(2);
       // Exact steps in rem, so they grow with A+ ...
@@ -928,8 +954,7 @@ test('at 320px with the largest text, a long model name wraps instead of widenin
   const base = { ...FIXTURE_ROUTE, routeKey: 'local-base-rewrite', mode: 'base', identity: 'mlx-community/Qwen3-4B-Instruct-2507-4bit', label: 'Local base model (test text only)', locationClass: 'local' };
   await page.setViewportSize({ width: 320, height: 640 });
   await open(page, { routes: [base, ASR_ROUTE] });
-  const bigger = page.getByRole('button', { name: 'Increase text size' });
-  while ((await bigger.getAttribute('aria-disabled')) !== 'true') await bigger.click();
+  await scaleTextToMax(page);
   const sideways = () =>
     page.evaluate(() => ({
       page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -950,36 +975,38 @@ for (const colorScheme of ['light', 'dark'] as const) {
   test(`the empty preview is muted but readable, and a draft is not (${colorScheme}; UI review)`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });
     await open(page);
-    // The preview has no fill of its own, so its text sits on the page background.
-    expect(await preview(page).evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
     const page_bg = over(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), [255, 255, 255]);
-    const text = over(await page.evaluate(() => getComputedStyle(document.body).color), page_bg);
+    const preview_bg = over(await preview(page).evaluate((el) => getComputedStyle(el).backgroundColor), page_bg);
+    const text = over(await page.evaluate(() => getComputedStyle(document.body).color), preview_bg);
     const empty = page.locator('.preview .empty');
     await expect(empty).toHaveText('Nothing generated yet');
     const look = await empty.evaluate((el) => ({ color: getComputedStyle(el).color, style: getComputedStyle(el).fontStyle }));
-    const hint = over(look.color, page_bg);
+    const hint = over(look.color, preview_bg);
     expect(look.style).toBe('italic');
     expect(hint).not.toEqual(text);
     // Muted: clearly lower contrast than the body text, but still 4.5:1 or more.
-    expect(contrast(hint, page_bg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(hint, page_bg)).toBeLessThan(contrast(text, page_bg) * 0.75);
+    expect(contrast(hint, preview_bg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(hint, preview_bg)).toBeLessThan(contrast(text, preview_bg) * 0.75);
     // A real draft is in the full text color.
     await transcript(page).fill('Meet at noon.');
     await rewriteButton(page).click();
     await complete(page, 'Meet at noon, please.');
     await expect(preview(page)).toHaveText('Meet at noon, please.');
-    expect(over(await preview(page).evaluate((el) => getComputedStyle(el).color), page_bg)).toEqual(text);
+    expect(over(await preview(page).evaluate((el) => getComputedStyle(el).color), preview_bg)).toEqual(text);
   });
 }
 
 /** Each corner radius in the page that is not zero, with the element it is on. */
 function cornerRadii(page: Page) {
   return page.evaluate(() => {
-    // The token as a computed length, so a token in rem would still compare.
-    const probe = document.body.appendChild(document.createElement('div'));
-    probe.style.borderTopLeftRadius = 'var(--radius)';
-    const token = getComputedStyle(probe).borderTopLeftRadius;
-    probe.remove();
+    const readToken = (name: string) => {
+      const probe = document.body.appendChild(document.createElement('div'));
+      probe.style.borderTopLeftRadius = `var(${name})`;
+      const value = getComputedStyle(probe).borderTopLeftRadius;
+      probe.remove();
+      return value;
+    };
+    const tokens = [readToken('--radius'), readToken('--radius-sm')];
     const corners = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius', 'borderBottomRightRadius'] as const;
     const rounded: { what: string; radius: string }[] = [];
     for (const el of Array.from(document.querySelectorAll('body *'))) {
@@ -988,17 +1015,17 @@ function cornerRadii(page: Page) {
         if (style[corner] !== '0px') rounded.push({ what: `${el.tagName.toLowerCase()}.${el.getAttribute('class') ?? ''}`, radius: style[corner] });
       }
     }
-    return { token, rounded };
+    return { tokens, rounded };
   });
 }
 
-test('every rounded corner uses the one radius token (UI review)', async ({ page }) => {
+test('every rounded corner uses the Anvil radius tokens (UI review)', async ({ page }) => {
   await open(page);
   const seen = new Set<string>();
   const check = async (state: string) => {
-    const { token, rounded } = await cornerRadii(page);
-    expect(token, state).not.toBe('0px');
-    expect(rounded.filter((r) => r.radius !== token), state).toEqual([]);
+    const { tokens, rounded } = await cornerRadii(page);
+    expect(tokens.every((t) => t !== '0px'), state).toBe(true);
+    expect(rounded.filter((r) => !tokens.includes(r.radius)), state).toEqual([]);
     for (const r of rounded) seen.add(r.what);
   };
   await check('empty');
@@ -1046,8 +1073,7 @@ test('wrapped notices leave no word alone on their last line, even at 320px with
   // Status lines are balanced; the explanations' longer paragraphs are wrapped "pretty".
   const wrapStyles = await page.evaluate(() => Array.from(document.querySelectorAll('.status'), (el) => getComputedStyle(el).textWrapStyle));
   expect(new Set(wrapStyles)).toEqual(new Set(['balance']));
-  const bigger = page.getByRole('button', { name: 'Increase text size' });
-  while ((await bigger.getAttribute('aria-disabled')) !== 'true') await bigger.click();
+  await scaleTextToMax(page);
   // With plain wrapping these two left "chosen." and "rewrite." alone on the last line.
   for (const selector of ['#audio-status', '#source-status']) {
     const lines = await wrappedLines(page, selector);
@@ -1626,7 +1652,7 @@ test('Not now or Escape keeps the recording without sending it; Transcribe works
   await expect(recordStatus(page)).not.toContainText('Nothing was sent');
 
   await page.reload();
-  await expect(page.getByRole('heading', { name: 'Session' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Anvil Scribe' })).toBeVisible();
   await startRecording(page);
   await page.getByRole('button', { name: 'Stop' }).click();
   await page.keyboard.press('Escape');
@@ -2049,10 +2075,123 @@ test.describe('Inspect', () => {
       // Nothing in the panel is clipped or scrolls sideways at this width, even at the largest text size.
       const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(await overflow()).toBeLessThanOrEqual(0);
-      const larger = page.getByRole('button', { name: 'A+ Increase text size' });
-      while ((await larger.getAttribute('aria-disabled')) !== 'true') await larger.click();
+      await scaleTextToMax(page);
+      await expect(inspectRegion(page)).toBeVisible();
       expect(await overflow()).toBeLessThanOrEqual(0);
       expect((await scan()).violations).toEqual([]);
     });
   }
+});
+
+test.describe('Anvil Scribe studio: profile selector, notebook multi-output tabs and library tabs', () => {
+  test('selecting a Scribe profile from the dropdown composes its instructions and appends notebook output tabs', async ({ page }) => {
+    await open(page);
+    await transcript(page).fill('Shipping docs update on Friday, remind Sam about release notes.');
+    await page.getByLabel('Profile').selectOption('email');
+    await steering(page).fill('Mention Friday noon.');
+    await rewriteButton(page).click();
+    const firstReq = await lastSent(page);
+    expect(firstReq.steering).toContain('Subject: <short subject>');
+    expect(firstReq.steering).toContain('Mention Friday noon.');
+    await complete(page, 'Subject: Friday Update\n\nHi,\n\nShipping Friday.\n\nBest,', 'j-email');
+    await expect(preview(page)).toContainText('Subject: Friday Update');
+
+    // Run a second profile on the same memo: both outputs coexist as notebook page tabs.
+    await page.getByLabel('Profile').selectOption('tasks');
+    await rewriteButton(page).click();
+    await complete(page, '- [ ] Remind Sam about release notes', 'j-tasks');
+    await expect(preview(page)).toHaveText('- [ ] Remind Sam about release notes');
+
+    const tabs = page.getByRole('tablist', { name: 'Saved drafts for this memo' });
+    await expect(tabs.getByRole('tab', { name: 'Email #1' })).toBeVisible();
+    await expect(tabs.getByRole('tab', { name: 'Task list #2' })).toBeVisible();
+
+    // Switching back to the earlier output tab shows it and copies its own verified handle.
+    await tabs.getByRole('tab', { name: 'Email #1' }).click();
+    await expect(preview(page)).toContainText('Subject: Friday Update');
+    await copyButton(page).click();
+    expect((await win<any[]>(page, '__copied')).map((c) => c.draftHandle)).toEqual(['d-j-email']);
+  });
+
+  for (const colorScheme of ['light', 'dark'] as const) {
+    test(`top-level History and Profiles tabs pass axe-core in ${colorScheme} mode`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width: 1280, height: 840 });
+      await open(page);
+      await transcript(page).fill('First studio memo.');
+      await page.getByRole('tab', { name: 'History (1)' }).click();
+      await expect(page.getByRole('heading', { name: 'History' })).toBeVisible();
+      const scan = () => new AxeBuilder({ page }).setLegacyMode().withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+      expect((await scan()).violations).toEqual([]);
+
+      await page.getByRole('button', { name: '+ New memo' }).click();
+      await expect(page.getByRole('heading', { name: 'Source' })).toBeVisible();
+      await transcript(page).fill('Second studio memo.');
+
+      await page.getByRole('tab', { name: /^Profiles/ }).click();
+      await expect(page.getByRole('heading', { name: 'Profiles' })).toBeVisible();
+      await page.getByRole('button', { name: '+ New profile' }).click();
+      await page.getByLabel('Profile name').fill('Standup update');
+      await page.getByLabel('Short description').fill('Yesterday, today, blockers.');
+      await page.getByLabel('Rewrite instructions').fill('Format with Yesterday, Today and Blockers headings.');
+      await page.getByRole('button', { name: 'Save profile' }).click();
+      await expect(page.getByRole('heading', { name: 'Standup update' })).toBeVisible();
+      expect((await scan()).violations).toEqual([]);
+
+      await page.getByRole('tab', { name: 'Compose' }).click();
+      await expect(page.getByLabel('Profile').locator('option', { hasText: 'Standup update' })).toHaveCount(1);
+
+      await settingsButton(page).click();
+      await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+      await expect(page.getByText('llm.voice', { exact: true })).toBeVisible();
+      await expect(page.getByText('llm.primary', { exact: true })).toBeVisible();
+      await expect(page.getByText('llm.secondary', { exact: true })).toBeVisible();
+      await page.getByRole('button', { name: '+ Add model' }).click();
+      await page.getByLabel('Display name').fill('External Writer');
+      await page.getByLabel('Model ID').fill('external-writer-v1');
+      await page.getByLabel('Endpoint URL').fill('https://api.example.test/v1');
+      await page.getByLabel('Key reference (optional)').fill('keychain:external-writer');
+      await page.getByRole('button', { name: 'Save model' }).click();
+      await expect(page.getByText('Custom · keychain:external-writer')).toBeVisible();
+      expect((await scan()).violations).toEqual([]);
+
+      await page.getByRole('button', { name: 'Done' }).click();
+      await expect(page.getByLabel('Model').locator('option', { hasText: 'External Writer (external-writer-v1)' })).toHaveCount(1);
+    });
+  }
+
+  test('switching or deleting a memo isolates drafts, preserves freshness on round-trip, and Cmd/Ctrl+Shift+C updates copy status', async ({ page }) => {
+    await open(page);
+    await transcript(page).fill('Memo A transcript.');
+    await rewriteButton(page).click();
+    await complete(page, 'Memo A rewritten draft.', 'j-memo-a');
+    await expect(preview(page)).toHaveText('Memo A rewritten draft.');
+    await expect(page.locator('#preview-label')).toContainText('Current draft');
+
+    // Keyboard copy updates #copy-status.
+    await page.keyboard.press('Control+Shift+C');
+    await expect(page.locator('#copy-status')).toContainText('Draft copied to the clipboard.');
+    expect((await win<any[]>(page, '__copied')).map((c) => c.draftHandle)).toEqual(['d-j-memo-a']);
+
+    // New memo starts with no leaked draft and Cmd/Ctrl+Shift+C does not copy Memo A.
+    await page.getByRole('tab', { name: 'History (1)' }).click();
+    await page.getByRole('button', { name: '+ New memo' }).click();
+    await expect(preview(page)).toHaveText('Nothing generated yet');
+    await expect(copyButton(page)).toHaveAttribute('aria-disabled', 'true');
+    await page.keyboard.press('Control+Shift+C');
+    expect((await win<any[]>(page, '__copied')).map((c) => c.draftHandle)).toEqual(['d-j-memo-a']);
+
+    // Returning to Memo A keeps its draft current (not falsely outdated).
+    await page.getByRole('tab', { name: 'History (2)' }).click();
+    await page.locator('.memo-card').filter({ hasText: 'Memo A transcript.' }).getByRole('button', { name: 'Open' }).click();
+    await expect(preview(page)).toHaveText('Memo A rewritten draft.');
+    await expect(page.locator('#preview-label')).toContainText('Current draft');
+
+    // Deleting Memo A clears the draft cleanly without leaking it to the remaining memo.
+    await page.getByRole('tab', { name: 'History (2)' }).click();
+    await page.locator('.memo-card').filter({ hasText: 'Memo A transcript.' }).getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('tab', { name: 'Compose' }).click();
+    await expect(preview(page)).toHaveText('Nothing generated yet');
+    await expect(copyButton(page)).toHaveAttribute('aria-disabled', 'true');
+  });
 });

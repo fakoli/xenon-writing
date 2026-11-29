@@ -73,7 +73,7 @@ test.beforeEach(async () => {
   watch(page);
   // No test may ever open a real microphone: the fake input device must be in force.
   expect(await app.evaluate(({ app: electronApp }) => electronApp.commandLine.hasSwitch('use-fake-device-for-media-stream'))).toBe(true);
-  await expect(page.getByRole('heading', { name: 'Session' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Anvil Scribe' })).toBeVisible();
 });
 
 test.afterEach(async () => {
@@ -193,13 +193,13 @@ async function backgroundAtCreation(): Promise<string> {
 
 // Whatever this machine's appearance, these two launches see a dark and a light system when the window opens.
 test('a launch in a dark system starts dark, before the page paints, and then follows the appearance', { tag: '@dark-launch' }, async () => {
-  expect(await backgroundAtCreation()).toBe('rgb(18, 18, 18)');
+  expect(await backgroundAtCreation()).toBe('rgb(10, 14, 19)');
   // While open, the window's background follows the page's. Dark first: the simulated reading ended one tick
   // after creation, and on a light machine only a real change of appearance (there, to dark) fires 'updated'.
   const window = await app.browserWindow(page);
   const pageBackground = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   const windowBackground = async () => asRgb(await window.evaluate((w) => w.getBackgroundColor()));
-  for (const [theme, rgb] of [['dark', 'rgb(18, 18, 18)'], ['light', 'rgb(255, 255, 255)'], ['dark', 'rgb(18, 18, 18)']] as const) {
+  for (const [theme, rgb] of [['dark', 'rgb(10, 14, 19)'], ['light', 'rgb(255, 255, 255)'], ['dark', 'rgb(10, 14, 19)']] as const) {
     await app.evaluate(({ nativeTheme }, source) => {
       nativeTheme.themeSource = source;
     }, theme);

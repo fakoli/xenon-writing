@@ -1,7 +1,6 @@
-import { useState } from 'react';
-import { copyEligibility, draftStatus } from './session.ts';
 import type { SessionState } from './session.ts';
 import type { RouteMode } from '../contracts/session.ts';
+import type { MemoOutput } from '../contracts/scribe.ts';
 import { statusKind } from './statusKind.ts';
 
 /** Fixture output is always labelled synthetic, never "local AI". */
@@ -11,46 +10,97 @@ export function modeLabel(mode: RouteMode): string {
   return 'Personalized model';
 }
 
-/**
- * What one copy attempt did. `expired`: main no longer holds this draft
- * (its handle was closed or evicted), so copying it again cannot work.
- * `failed`: anything else, such as the clipboard write throwing.
- */
 export type CopyOutcome = 'copied' | 'expired' | 'failed';
+
+export interface CopyFeedback {
+  readonly handle: string;
+  readonly outcome: CopyOutcome;
+}
 
 /** Read-only preview. Text is rendered as text, never as HTML. */
 export function DraftPane({
   state,
+  outputs,
+  selectedOutput,
+  sessionDraftOwned,
+  copyFeedback,
+  onSelectOutput,
   onCopy,
 }: {
   readonly state: SessionState;
-  readonly onCopy: (() => Promise<CopyOutcome>) | null;
+  readonly outputs: readonly MemoOutput[];
+  readonly selectedOutput: MemoOutput | null;
+  /** True only when state.draft belongs to the currently active memo. */
+  readonly sessionDraftOwned: boolean;
+  readonly copyFeedback: CopyFeedback | null;
+  readonly onSelectOutput: (outputId: string) => void;
+  readonly onCopy: ((draftHandle: string) => Promise<CopyOutcome>) | null;
 }) {
-  const draft = state.draft;
-  const status = draftStatus(state);
-  const eligibility = copyEligibility(state);
-  const canCopy = onCopy !== null && eligibility.allowed;
-  // The last copy result, shown only while the same draft is on screen.
-  const [copied, setCopied] = useState<{ handle: string; outcome: CopyOutcome } | null>(null);
-  const copyNote = copied !== null && copied.handle === draft?.draftHandle ? copied : null;
+  const sessionDraft = sessionDraftOwned ? state.draft : null;
+  const shownText = selectedOutput !== null ? selectedOutput.text : sessionDraft !== null ? sessionDraft.text : null;
+  const shownHandle = selectedOutput !== null ? selectedOutput.draftHandle : sessionDraft !== null ? sessionDraft.draftHandle : null;
+
+  const isStale =
+    shownHandle === null
+      ? false
+      : state.pending !== null
+        ? true
+        : selectedOutput !== null
+          ? selectedOutput.transcriptSnapshot !== state.transcript || selectedOutput.steeringSnapshot !== state.steering
+          : sessionDraft !== null && (sessionDraft.sourceRevision !== state.sourceRevision || sessionDraft.steeringRevision !== state.steeringRevision);
+  const status = shownHandle === null ? 'none' : isStale ? 'previous' : 'current';
+  const canCopy = onCopy !== null && shownHandle !== null;
+  const copyNote = copyFeedback !== null && copyFeedback.handle === shownHandle ? copyFeedback : null;
 
   const copy = async () => {
-    if (!canCopy) return;
-    const handle = eligibility.draftHandle;
-    setCopied({ handle, outcome: await onCopy() });
+    if (!canCopy || shownHandle === null) return;
+    await onCopy(shownHandle);
   };
-  // The exact model, not the route's name: the header names the route and where it runs (UI review).
-  // A draft can only come from the session's route (main and the reducer refuse any other mode or identity).
-  // Fixture output still says it is synthetic here, next to the draft, since the header scrolls away.
-  const source = draft ?? state.route;
-  const model = source === null ? null : source.mode === 'fixture' ? `Model: ${source.identity} (synthetic)` : `Model: ${source.identity}`;
+
+  const source = selectedOutput ?? sessionDraft ?? state.route;
+  const model =
+    source === null
+      ? null
+      : source.mode === 'fixture'
+        ? `Model: ${source.identity} (synthetic)`
+        : `Model: ${source.identity}`;
+
   return (
-    <section className="pane draft" aria-labelledby="draft-heading">
-      <h2 id="draft-heading">Draft</h2>
-      {model === null ? null : <p className="identity">{model}</p>}
-      <p id="preview-label" className="preview-label">
-        {status === 'previous' ? 'Previous draft' : status === 'current' ? 'Current draft' : 'Draft preview'}
+    <section className="pane draft notebook-sheet" aria-labelledby="draft-heading">
+      <div className="pane-head">
+        <h2 id="draft-heading">Draft</h2>
+        {model === null ? null : <p className="identity">{model}</p>}
+      </div>
+
+      {outputs.length > 1 ? (
+        <div className="output-tabs" role="tablist" aria-label="Saved drafts for this memo">
+          {outputs.map((output, index) => {
+            const isSelected = selectedOutput?.id === output.id;
+            return (
+              <button
+                key={output.id}
+                type="button"
+                role="tab"
+                className="output-tab"
+                aria-selected={isSelected}
+                onClick={() => onSelectOutput(output.id)}
+              >
+                {`${output.profileLabel} #${index + 1}`}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <p id="preview-label" className="preview-label field-label-row" data-empty={status === 'none' ? 'true' : undefined}>
+        <span>{status === 'previous' ? 'Previous draft' : status === 'current' ? 'Current draft' : 'Notebook'}</span>
+        {selectedOutput !== null ? (
+          <span className="pill" aria-hidden="true" data-tone={status === 'previous' ? 'warn' : 'brand'}>
+            {status === 'previous' ? `${selectedOutput.profileLabel} · Outdated` : selectedOutput.profileLabel}
+          </span>
+        ) : null}
       </p>
+
       <div
         className="preview"
         role="textbox"
@@ -59,12 +109,15 @@ export function DraftPane({
         aria-labelledby="preview-label"
         tabIndex={0}
       >
-        {draft === null ? <span className="empty">Nothing generated yet</span> : draft.text}
+        {shownText === null ? <span className="empty">Nothing generated yet</span> : shownText}
       </div>
+
       <div className="actions">
-        {/* A stale draft is copied only from a button that names it as the previous draft. */}
         <button id="copy-draft" type="button" className="primary" aria-disabled={!canCopy} aria-describedby="copy-status" onClick={() => void copy()}>
           {status === 'previous' ? 'Copy previous draft' : 'Copy draft'}
+          <span className="kbd" aria-hidden="true">
+            ⌘⇧C
+          </span>
         </button>
       </div>
       <p id="copy-status" className="status" role="status" data-kind={copyNote === null ? undefined : statusKind(copyNote.outcome === 'copied' ? '✓' : '⚠')}>
